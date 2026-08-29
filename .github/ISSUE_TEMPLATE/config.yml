@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Desktop application (CustomKeyboard)
+    url: https://github.com/kurta999/CustomKeyboard
+    about: Issues with the PC side of the bridge belong in the CustomKeyboard repository.

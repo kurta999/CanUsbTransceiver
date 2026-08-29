@@ -1,81 +1,58 @@
+# ---- STM32CubeIDE / Eclipse ------------------------------------------------
 .metadata
-bin/
-tmp/
-*.tmp
-*.bak
-*.swp
-*~.nib
-local.properties
 .settings/language.settings.xml
-commitid.h
 .loadpath
 .recommenders
-
-# External tool builders
-.externalToolBuilders/
-
-# PyDev specific (Python IDE for Eclipse)
-*.pydevproject
-
-# Java annotation processor (APT)
-.factorypath
-
-# PDT-specific (PHP Development Tools)
-.buildpath
-
-# sbteclipse plugin
-.target
-
-# Tern plugin
-.tern-project
-
-# TeXlipse plugin
-.texlipse
-
-# STS (Spring Tool Suite)
-.springBeans
-
-# Code Recommenders
 .recommenders/
-
-# Scala IDE specific (Scala & Java development for Eclipse)
+.externalToolBuilders/
 .cache-main
-.scala_dependencies
-.worksheet
+.factorypath
+local.properties
 Debug/
+Release/
 Backup_Debug/
 Backup_Release/
-Release/
 TrueSTUDIO/
-Screenshots/
 
-# Visual Studio
-.vs/
-Win32/
-x64/
-*.aps
-logfile.txt
-*.db
-output.txt
-struct_in.txt
-struct_out.txt
-settings.ini
-
-# Graphs
-Graphs/Temperature.html
-Graphs/Humidity.html
-Graphs/CO2.html
-Graphs/Lux.html
-Graphs/VOC.html
-Graphs/CCT.html
-Graphs/PM10.html
-Graphs/PM25.html
-
-# Linux
+# ---- CMake / command line builds -------------------------------------------
 build/
+build-*/
+cmake-build-*/
+out/
+CMakeUserPresets.json
+compile_commands.json
 
-# Unit tests
-UnitTests/x64
+# ---- Build outputs ---------------------------------------------------------
+*.elf
+*.bin
+*.hex
+*.map
+*.o
+*.obj
+*.d
+*.su
+*.lst
+commitid.h
 
-#Special
+# ---- Editors / IDEs --------------------------------------------------------
+.vs/
+.vscode/
+.idea/
+*.code-workspace
+*~
+*~.nib
+*.swp
+*.bak
+*.tmp
+tmp/
+
+# ---- OS --------------------------------------------------------------------
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# ---- Misc ------------------------------------------------------------------
+Screenshots/
+logfile.txt
+output.txt
 tools/

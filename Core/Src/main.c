@@ -36,6 +36,40 @@
 
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
+
+/* Size of the FDCAN RX payload buffer.
+   FDCAN1 is initialised with FDCAN_FRAME_FD_BRS, so HAL_FDCAN_GetRxMessage()
+   may write up to 64 payload bytes. The buffer has to be able to take a full
+   CAN FD frame even though the host protocol only forwards the first 8. */
+#define FDCAN_RX_DATA_SIZE            64U
+
+/* Longest UART burst the frame parser keeps; anything beyond is discarded. */
+#define UART_RX_FRAME_MAX             64U
+
+/* Blocking UART transmit timeout for one protocol frame, in ms. */
+#define UART_TX_TIMEOUT_MS            100U
+
+/* Upper bound for waiting on a pending CAN TX buffer, in ms. Without a bound
+   a bus without an acknowledging node would spin here until the watchdog
+   resets the MCU. */
+#define FDCAN_TX_PENDING_TIMEOUT_MS   10U
+
+/* Frame markers of the UART wire protocol (little endian on the wire). */
+#define MAGIC_HOST_TO_CAN             0xAABBCCDDU
+#define MAGIC_CAN_TO_HOST             0xAABBCCDEU
+
+/* Debug traces.
+   printf() is deliberately compiled out by default: __io_putchar() is not
+   implemented on this board, and newlib's stdout buffer would be allocated
+   from the heap and formatted on a 1.5 kB task stack - from inside interrupt
+   context in some of the call sites. Configure with -DENABLE_DEBUG_PRINTF
+   (CMake: -DENABLE_DEBUG_PRINTF=ON) after providing an __io_putchar(). */
+#ifdef ENABLE_DEBUG_PRINTF
+  #define DBG_PRINTF(...)   printf(__VA_ARGS__)
+#else
+  #define DBG_PRINTF(...)   ((void)0)
+#endif
+
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -57,15 +91,20 @@ osThreadId defaultTaskHandle;
 FDCAN_FilterTypeDef sFilterConfig;
 FDCAN_RxHeaderTypeDef RxHeader;
 
-uint8_t RxData[16];
+uint8_t RxData[FDCAN_RX_DATA_SIZE];
 
 uint8_t rx_circular_buffer[512];
 uint8_t uart_byte = 0;
-uint16_t uart_recv_cnt = 0;
 
 circbuff_t uart_cb;
 
-uint8_t uart_timeout_flag = 0, uart_data_recv = 0;
+/* Written from interrupt context, polled by StartDefaultTask() - must be
+   volatile so the compiler reloads them on every iteration. */
+volatile uint8_t uart_timeout_flag = 0, uart_data_recv = 0;
+
+/* Set when re-arming the UART receiver from an interrupt failed; the task
+   loop retries so a single glitch cannot kill the link until the next reset. */
+static volatile uint8_t uart_rx_restart_pending = 0;
 
 #pragma pack(push, 1)
 typedef struct
@@ -89,7 +128,10 @@ static void MX_IWDG_Init(void);
 void StartDefaultTask(void const * argument);
 
 /* USER CODE BEGIN PFP */
-
+static uint8_t  FDCAN_DlcToLength(uint32_t dlc);
+static uint32_t FDCAN_LengthToDlc(uint8_t length);
+static void     FDCAN_ForwardRxFrameToUart(FDCAN_HandleTypeDef *hfdcan, uint32_t rx_location);
+static void     UART_RearmReceive(void);
 /* USER CODE END PFP */
 
 /* Private user code ---------------------------------------------------------*/
@@ -409,12 +451,91 @@ static void MX_GPIO_Init(void)
 }
 
 /* USER CODE BEGIN 4 */
-/* USER CODE BEGIN 4 */
+
+/**
+  * @brief  Translate an FDCAN DLC code into a payload length in bytes.
+  * @note   CAN FD frames longer than 8 bytes cannot be represented by the
+  *         host protocol and are reported as length 0.
+  */
+static uint8_t FDCAN_DlcToLength(uint32_t dlc)
+{
+  switch(dlc)
+  {
+    case FDCAN_DLC_BYTES_0: return 0;
+    case FDCAN_DLC_BYTES_1: return 1;
+    case FDCAN_DLC_BYTES_2: return 2;
+    case FDCAN_DLC_BYTES_3: return 3;
+    case FDCAN_DLC_BYTES_4: return 4;
+    case FDCAN_DLC_BYTES_5: return 5;
+    case FDCAN_DLC_BYTES_6: return 6;
+    case FDCAN_DLC_BYTES_7: return 7;
+    case FDCAN_DLC_BYTES_8: return 8;
+    default:                return 0;
+  }
+}
+
+/**
+  * @brief  Translate a payload length in bytes into an FDCAN DLC code.
+  */
+static uint32_t FDCAN_LengthToDlc(uint8_t length)
+{
+  switch(length)
+  {
+    case 0:  return FDCAN_DLC_BYTES_0;
+    case 1:  return FDCAN_DLC_BYTES_1;
+    case 2:  return FDCAN_DLC_BYTES_2;
+    case 3:  return FDCAN_DLC_BYTES_3;
+    case 4:  return FDCAN_DLC_BYTES_4;
+    case 5:  return FDCAN_DLC_BYTES_5;
+    case 6:  return FDCAN_DLC_BYTES_6;
+    case 7:  return FDCAN_DLC_BYTES_7;
+    case 8:  return FDCAN_DLC_BYTES_8;
+    default: return FDCAN_DLC_BYTES_0;
+  }
+}
+
+/**
+  * @brief  Pop one frame from an RX FIFO and push it to the host over UART.
+  * @param  hfdcan       FDCAN handle that raised the notification.
+  * @param  rx_location  FDCAN_RX_FIFO0 or FDCAN_RX_FIFO1.
+  * @note   Runs in interrupt context. A failed read is dropped instead of
+  *         trapping in Error_Handler(), so one bad frame cannot take the
+  *         bridge down.
+  */
+static void FDCAN_ForwardRxFrameToUart(FDCAN_HandleTypeDef *hfdcan, uint32_t rx_location)
+{
+  UartCanData d;
+
+  if(HAL_FDCAN_GetRxMessage(hfdcan, rx_location, &RxHeader, RxData) != HAL_OK)
+    return;
+
+  d.magic_number = MAGIC_CAN_TO_HOST;
+  d.frame_id     = RxHeader.Identifier;
+  d.data_len     = FDCAN_DlcToLength(RxHeader.DataLength);
+  memcpy(d.data, RxData, sizeof(d.data));  /* 8 is constant, this is not a bug */
+  d.crc = crc16_calculate((uint8_t*)&d, sizeof(d) - sizeof(d.crc));
+
+  HAL_UART_Transmit(&huart4, (uint8_t*)&d, sizeof(d), UART_TX_TIMEOUT_MS);
+  HAL_GPIO_TogglePin(LED_OK_GPIO_Port, LED_OK_Pin);
+}
+
+/**
+  * @brief  Re-arm the single byte interrupt driven UART reception.
+  * @note   If the peripheral is momentarily busy the retry is deferred to the
+  *         task loop instead of being silently lost.
+  */
+static void UART_RearmReceive(void)
+{
+  if(HAL_UART_Receive_IT(&huart4, &uart_byte, 1) != HAL_OK)
+    uart_rx_restart_pending = 1;
+  else
+    uart_rx_restart_pending = 0;
+}
 
 void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
 {
   circbuff_add_byte(&uart_cb, uart_byte);
-  HAL_UART_Receive_IT(&huart4, &uart_byte, 1);
+  UART_RearmReceive();
   TIM16->CNT = 0;
   uart_timeout_flag = 0;
   uart_data_recv = 1;
@@ -425,133 +546,52 @@ void HAL_UART_TxCpltCallback(UART_HandleTypeDef *huart)
 
 }
 
+/**
+  * @brief  UART error callback.
+  * @note   HAL aborts the ongoing interrupt driven reception when a parity,
+  *         framing or noise error is detected. Without re-arming it here the
+  *         host link stays dead until the next reset - which is what used to
+  *         happen after a single line glitch or a hot-plugged FT232.
+  */
 void HAL_UART_ErrorCallback(UART_HandleTypeDef *huart)
 {
+  if(huart->Instance != UART4)
+    return;
 
+  __HAL_UART_CLEAR_PEFLAG(huart);
+  __HAL_UART_CLEAR_FEFLAG(huart);
+  __HAL_UART_CLEAR_NEFLAG(huart);
+  __HAL_UART_CLEAR_OREFLAG(huart);
+
+  UART_RearmReceive();
 }
 
 /**
-  * @brief  Rx FIFO 0 callback.
-  * @param  hfdcan pointer to an FDCAN_HandleTypeDef structure that contains
-  *         the configuration information for the specified FDCAN.
-  * @param  RxFifo0ITs indicates which Rx FIFO 0 interrupts are signaled.
-  *         This parameter can be any combination of @arg FDCAN_Rx_Fifo0_Interrupts.
-  * @retval None
+  * @brief  Rx FIFO 0 callback (standard IDs).
   */
 void HAL_FDCAN_RxFifo0Callback(FDCAN_HandleTypeDef *hfdcan, uint32_t RxFifo0ITs)
 {
   if((RxFifo0ITs & FDCAN_IT_RX_FIFO0_NEW_MESSAGE) != 0)
-  {
-    /* Retrieve Rx messages from RX FIFO0 */
-    if (HAL_FDCAN_GetRxMessage(hfdcan, FDCAN_RX_FIFO0, &RxHeader, RxData) != HAL_OK)
-    {
-      Error_Handler();
-    }
-
-    UartCanData d;
-    d.magic_number = 0xAABBCCDE; //__bswap32(0xAABBCCDE);
-    d.frame_id = RxHeader.Identifier;
-    switch(RxHeader.DataLength)
-    {
-      case FDCAN_DLC_BYTES_0:
-        d.data_len = 0;
-        break;
-      case FDCAN_DLC_BYTES_1:
-        d.data_len = 1;
-        break;
-      case FDCAN_DLC_BYTES_2:
-        d.data_len = 2;
-        break;
-      case FDCAN_DLC_BYTES_3:
-        d.data_len = 3;
-        break;
-      case FDCAN_DLC_BYTES_4:
-        d.data_len = 4;
-        break;
-      case FDCAN_DLC_BYTES_5:
-        d.data_len = 5;
-        break;
-      case FDCAN_DLC_BYTES_6:
-        d.data_len = 6;
-        break;
-      case FDCAN_DLC_BYTES_7:
-        d.data_len = 7;
-        break;
-      case FDCAN_DLC_BYTES_8:
-        d.data_len = 8;
-        break;
-      default:
-        d.data_len = 0;
-        break;
-    }
-    memcpy(d.data, RxData, 8);  /* 8 is constant, this is not a bug */
-    d.crc = crc16_calculate((uint8_t*)&d, sizeof(d) - 2);
-    HAL_UART_Transmit(&huart4, (uint8_t*)&d, sizeof(d), 100);
-    HAL_GPIO_TogglePin(LED_OK_GPIO_Port, LED_OK_Pin);
-  }
+    FDCAN_ForwardRxFrameToUart(hfdcan, FDCAN_RX_FIFO0);
 }
 
+/**
+  * @brief  Rx FIFO 1 callback (extended IDs).
+  */
 void HAL_FDCAN_RxFifo1Callback(FDCAN_HandleTypeDef *hfdcan, uint32_t RxFifo1ITs)
 {
   if((RxFifo1ITs & FDCAN_IT_RX_FIFO1_NEW_MESSAGE) != 0)
-  {
-    /* Retrieve Rx messages from RX FIFO0 */
-    if (HAL_FDCAN_GetRxMessage(hfdcan, FDCAN_RX_FIFO1, &RxHeader, RxData) != HAL_OK)
-    {
-      Error_Handler();
-    }
-
-    UartCanData d;
-    d.magic_number = 0xAABBCCDE; //__bswap32(0xAABBCCDE);
-    d.frame_id = RxHeader.Identifier;
-    switch(RxHeader.DataLength)
-    {
-      case FDCAN_DLC_BYTES_0:
-        d.data_len = 0;
-        break;
-      case FDCAN_DLC_BYTES_1:
-        d.data_len = 1;
-        break;
-      case FDCAN_DLC_BYTES_2:
-        d.data_len = 2;
-        break;
-      case FDCAN_DLC_BYTES_3:
-        d.data_len = 3;
-        break;
-      case FDCAN_DLC_BYTES_4:
-        d.data_len = 4;
-        break;
-      case FDCAN_DLC_BYTES_5:
-        d.data_len = 5;
-        break;
-      case FDCAN_DLC_BYTES_6:
-        d.data_len = 6;
-        break;
-      case FDCAN_DLC_BYTES_7:
-        d.data_len = 7;
-        break;
-      case FDCAN_DLC_BYTES_8:
-        d.data_len = 8;
-        break;
-      default:
-        d.data_len = 0;
-        break;
-    }
-    memcpy(d.data, RxData, 8);  /* 8 is constant, this is not a bug */
-    d.crc = crc16_calculate((uint8_t*)&d, sizeof(d) - 2);
-    HAL_UART_Transmit(&huart4, (uint8_t*)&d, sizeof(d), 100);
-    HAL_GPIO_TogglePin(LED_OK_GPIO_Port, LED_OK_Pin);
-  }
+    FDCAN_ForwardRxFrameToUart(hfdcan, FDCAN_RX_FIFO1);
 }
 
 void HAL_FDCAN_TxEventFifoCallback(FDCAN_HandleTypeDef *hfdcan, uint32_t TxEventFifoITs)
 {
-  printf("TX fifo");
+  DBG_PRINTF("TX fifo");
 }
 
 void HAL_FDCAN_TxBufferCompleteCallback(FDCAN_HandleTypeDef *hfdcan, uint32_t BufferIndexes)
 {
-  printf("complete");
+  DBG_PRINTF("complete");
 }
 /* USER CODE END 4 */
 
@@ -628,104 +668,103 @@ void StartDefaultTask(void const * argument)
   /* Infinite loop */
   for(;;)
   {
+    /* A UART error interrupt may have left the receiver disarmed. */
+    if(uart_rx_restart_pending)
+      UART_RearmReceive();
+
     if(uart_timeout_flag && uart_data_recv)
     {
-      printf("uart timeout");
+      DBG_PRINTF("uart timeout");
 
       uart_data_recv = 0;
 
-
       uint8_t b = 0;
-      uint8_t cnt = 0;
+      uint16_t cnt = 0;
 
-      uint8_t buffer[64];
+      uint8_t buffer[UART_RX_FRAME_MAX];
       memset(buffer, 0, sizeof(buffer));
+
+      /* Always drain the circular buffer, but never write past the frame
+         buffer. Overlong bursts are counted and dropped instead of trapping
+         in Error_Handler(), which used to hang the bridge until the watchdog
+         fired. */
       while(circbuff_get_byte(&uart_cb, &b))
       {
-        if(cnt >= sizeof(buffer) - 1)
-          Error_Handler();
-
-        buffer[cnt++] = b;
+        if(cnt < sizeof(buffer))
+          buffer[cnt] = b;
+        if(cnt < UINT16_MAX)
+          cnt++;
       }
 
-      if(buffer[3] == 0xAA && buffer[2] == 0xBB && buffer[1] == 0xCC && buffer[0] == 0xDD) /* Magic number matches */
+      if(cnt > sizeof(buffer))
+        cnt = sizeof(buffer);
+
+      if(cnt < sizeof(UartCanData))
+      {
+        DBG_PRINTF("short frame");
+      }
+      else if(buffer[3] == 0xAA && buffer[2] == 0xBB && buffer[1] == 0xCC && buffer[0] == 0xDD) /* Magic number matches */
       {
         UartCanData d;
-        d.magic_number = 0xAABBCCDD;
-        d.frame_id = buffer[7] << 24 | buffer[6] << 16 | buffer[5] << 8 | buffer[4];
+        d.magic_number = MAGIC_HOST_TO_CAN;
+        d.frame_id = (uint32_t)buffer[7] << 24 | (uint32_t)buffer[6] << 16 | (uint32_t)buffer[5] << 8 | (uint32_t)buffer[4];
         d.data_len = buffer[8];
-        d.crc = buffer[18] << 8 | buffer[17];
+        d.crc = (uint16_t)(buffer[18] << 8 | buffer[17]);
         memcpy(d.data, &buffer[9], sizeof(d.data));
 
-        volatile uint16_t crc = crc16_calculate((uint8_t*)&d, sizeof(d) - 2);
+        uint16_t crc = crc16_calculate((uint8_t*)&d, sizeof(d) - sizeof(d.crc));
 
         if(crc == d.crc)
         {
-
-          uint32_t dlc_stm = FDCAN_DLC_BYTES_8;
-          switch(d.data_len)
+          if(d.data_len > sizeof(d.data))
           {
-            case 0:
-              dlc_stm = FDCAN_DLC_BYTES_0;
-              break;
-            case 1:
-              dlc_stm = FDCAN_DLC_BYTES_1;
-              break;
-            case 2:
-              dlc_stm = FDCAN_DLC_BYTES_2;
-              break;
-            case 3:
-              dlc_stm = FDCAN_DLC_BYTES_3;
-              break;
-            case 4:
-              dlc_stm = FDCAN_DLC_BYTES_4;
-              break;
-            case 5:
-              dlc_stm = FDCAN_DLC_BYTES_5;
-              break;
-            case 6:
-              dlc_stm = FDCAN_DLC_BYTES_6;
-              break;
-            case 7:
-              dlc_stm = FDCAN_DLC_BYTES_7;
-              break;
-            case 8:
-              dlc_stm = FDCAN_DLC_BYTES_8;
-              break;
-            default:
-              dlc_stm = FDCAN_DLC_BYTES_0;
-              break;
+            DBG_PRINTF("invalid length");
           }
-
-          /* Prepare Tx message Header */
-          FDCAN_TxHeaderTypeDef TxHeader;
-          TxHeader.Identifier = d.frame_id;
-          TxHeader.IdType = d.frame_id > 0x7FF ? FDCAN_EXTENDED_ID : FDCAN_STANDARD_ID;
-          TxHeader.TxFrameType = FDCAN_DATA_FRAME;
-          TxHeader.DataLength = dlc_stm;
-          TxHeader.ErrorStateIndicator = FDCAN_ESI_PASSIVE;
-          TxHeader.BitRateSwitch = FDCAN_BRS_OFF;
-          TxHeader.FDFormat = FDCAN_CLASSIC_CAN;
-          TxHeader.TxEventFifoControl = FDCAN_STORE_TX_EVENTS;
-          TxHeader.MessageMarker = 0x52;
-
-          if (HAL_FDCAN_AddMessageToTxFifoQ(&hfdcan1, &TxHeader, d.data) != HAL_OK)
+          else
           {
-            //Error_Handler();
-          }
+            /* Prepare Tx message Header */
+            FDCAN_TxHeaderTypeDef TxHeader;
+            TxHeader.Identifier = d.frame_id;
+            TxHeader.IdType = d.frame_id > 0x7FF ? FDCAN_EXTENDED_ID : FDCAN_STANDARD_ID;
+            TxHeader.TxFrameType = FDCAN_DATA_FRAME;
+            TxHeader.DataLength = FDCAN_LengthToDlc(d.data_len);
+            TxHeader.ErrorStateIndicator = FDCAN_ESI_PASSIVE;
+            TxHeader.BitRateSwitch = FDCAN_BRS_OFF;
+            TxHeader.FDFormat = FDCAN_CLASSIC_CAN;
+            TxHeader.TxEventFifoControl = FDCAN_STORE_TX_EVENTS;
+            TxHeader.MessageMarker = 0x52;
 
-          if(d.frame_id > 0x7FF)
-            printf("big frame");
-          while(HAL_FDCAN_IsTxBufferMessagePending(&hfdcan1, d.frame_id > 0x7FF ? 1 : 0)) {}
+            if (HAL_FDCAN_AddMessageToTxFifoQ(&hfdcan1, &TxHeader, d.data) != HAL_OK)
+            {
+              DBG_PRINTF("tx queue full");
+            }
+
+            if(d.frame_id > 0x7FF)
+              DBG_PRINTF("big frame");
+
+            /* Wait for the frame to leave the controller, but bounded: on a
+               bus with no other node the transmission is never acknowledged
+               and this used to spin forever without kicking the watchdog. */
+            uint32_t tx_wait_start = HAL_GetTick();
+            while(HAL_FDCAN_IsTxBufferMessagePending(&hfdcan1, d.frame_id > 0x7FF ? 1 : 0))
+            {
+              if((HAL_GetTick() - tx_wait_start) >= FDCAN_TX_PENDING_TIMEOUT_MS)
+              {
+                DBG_PRINTF("tx timeout");
+                break;
+              }
+              HAL_IWDG_Refresh(&hiwdg);
+            }
+          }
         }
         else
         {
-          printf("invalid crc");
+          DBG_PRINTF("invalid crc");
         }
       }
       else
       {
-        printf("invalid buffer");
+        DBG_PRINTF("invalid buffer");
       }
     }
     osDelay(1);

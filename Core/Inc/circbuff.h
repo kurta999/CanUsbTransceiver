@@ -6,12 +6,12 @@
 typedef uint16_t circbuffsize_t;
 
 #pragma pack(4)
-typedef struct  
+typedef struct
 {
   uint8_t* buff_ptr;  /**< Pointer for a buffer which used as circular buffer */
   uint8_t* end_ptr;  /**< Circular buffer's end pointer */
-  uint8_t* head_ptr;  /**< Circular buffer's head pointer */
-  uint8_t* tail_ptr;  /**< Circular buffer's tail pointer */
+  uint8_t* volatile head_ptr;  /**< Circular buffer's head pointer, advanced from interrupt context */
+  uint8_t* volatile tail_ptr;  /**< Circular buffer's tail pointer, advanced from thread context */
 } circbuff_t;  /**< Circular buffer structure */
 #pragma pack()
 

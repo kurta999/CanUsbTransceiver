@@ -1,0 +1,54 @@
+name: Bug report
+description: Something in the firmware does not behave as documented
+labels: [bug]
+body:
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: What did you expect instead?
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Flash ...
+        2. Send CAN frame ID 0x123 with ...
+        3. Host receives ...
+    validations:
+      required: true
+
+  - type: input
+    id: hardware
+    attributes:
+      label: Hardware
+      description: Board, CAN transceiver, USB-UART adapter
+      placeholder: NUCLEO-G474RE + Waveshare SN65HVD230 + FT232RL
+    validations:
+      required: true
+
+  - type: input
+    id: bitrate
+    attributes:
+      label: CAN bitrate / UART baudrate
+      placeholder: 500 kbit/s, 921600 baud
+
+  - type: dropdown
+    id: build
+    attributes:
+      label: How did you build the firmware?
+      options:
+        - STM32CubeIDE
+        - CMake + arm-none-eabi-gcc
+        - Prebuilt release binary
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs or captured traffic
+      render: text

@@ -1,0 +1,65 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build and publish firmware
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install Arm GNU toolchain
+        run: |
+          set -euo pipefail
+          for attempt in 1 2 3; do
+            sudo apt-get update && break || { echo "apt-get update failed ($attempt)"; sleep 10; }
+          done
+          # libnewlib-arm-none-eabi is only a *Recommends* of gcc-arm-none-eabi
+          # and must be named explicitly, otherwise --specs=nano.specs fails.
+          sudo apt-get install -y \
+            gcc-arm-none-eabi \
+            binutils-arm-none-eabi \
+            libnewlib-arm-none-eabi \
+            ninja-build
+          arm-none-eabi-gcc --version
+
+      - name: Build release firmware
+        run: |
+          set -euo pipefail
+          cmake -B build -G Ninja \
+                -DCMAKE_TOOLCHAIN_FILE=cmake/arm-none-eabi-gcc.cmake \
+                -DCMAKE_BUILD_TYPE=Release
+          cmake --build build
+
+      - name: Collect artifacts
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME}"
+          mkdir -p dist
+          for ext in elf hex bin map; do
+            src="build/CanUsbTransceiver.${ext}"
+            [ -s "$src" ] || { echo "::error::$src is missing or empty"; exit 1; }
+            cp "$src" "dist/CanUsbTransceiver-${version}.${ext}"
+          done
+          arm-none-eabi-size -B build/CanUsbTransceiver.elf | tee "dist/CanUsbTransceiver-${version}.size.txt"
+          (cd dist && sha256sum ./* > SHA256SUMS)
+          ls -l dist
+
+      - name: Publish GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          draft: false

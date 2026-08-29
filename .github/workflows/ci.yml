@@ -1,0 +1,171 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # Ubuntu 24.04 ships the Arm GNU toolchain 13.2.
+  #
+  # libnewlib-arm-none-eabi must be named explicitly: it is only a *Recommends*
+  # of gcc-arm-none-eabi, so any install that drops recommends leaves the
+  # toolchain without nano.specs / libc_nano and the link step fails with
+  # "undefined reference to _exit".
+  TOOLCHAIN_PACKAGES: >-
+    gcc-arm-none-eabi
+    binutils-arm-none-eabi
+    libnewlib-arm-none-eabi
+    ninja-build
+
+jobs:
+  build:
+    name: Build ${{ matrix.build_type }}
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        build_type: [Debug, Release]
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Arm GNU toolchain
+        run: |
+          set -euo pipefail
+          for attempt in 1 2 3; do
+            sudo apt-get update && break || { echo "apt-get update failed ($attempt)"; sleep 10; }
+          done
+          sudo apt-get install -y $TOOLCHAIN_PACKAGES
+
+      - name: Verify toolchain
+        run: |
+          set -euo pipefail
+          arm-none-eabi-gcc --version
+          cmake --version | head -1
+          ninja --version
+          # Fails loudly here rather than with a confusing linker error later.
+          specs="$(arm-none-eabi-gcc -print-file-name=nano.specs)"
+          if [ ! -f "$specs" ]; then
+            echo "::error::newlib nano.specs not found - libnewlib-arm-none-eabi is missing"
+            exit 1
+          fi
+          echo "nano.specs: $specs"
+
+      - name: Configure
+        run: |
+          cmake -B build -G Ninja \
+                -DCMAKE_TOOLCHAIN_FILE=cmake/arm-none-eabi-gcc.cmake \
+                -DCMAKE_BUILD_TYPE=${{ matrix.build_type }}
+
+      - name: Build
+        run: cmake --build build
+
+      - name: Verify build outputs
+        run: |
+          set -euo pipefail
+          for f in CanUsbTransceiver.elf CanUsbTransceiver.hex CanUsbTransceiver.bin CanUsbTransceiver.map; do
+            if [ ! -s "build/$f" ]; then
+              echo "::error::expected build output build/$f is missing or empty"
+              exit 1
+            fi
+          done
+          ls -l build/CanUsbTransceiver.*
+
+      - name: Firmware size
+        run: |
+          {
+            echo "### Firmware size - ${{ matrix.build_type }}"
+            echo ''
+            echo '```'
+            arm-none-eabi-size -B build/CanUsbTransceiver.elf
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload firmware
+        uses: actions/upload-artifact@v4
+        with:
+          name: CanUsbTransceiver-${{ matrix.build_type }}
+          path: |
+            build/CanUsbTransceiver.elf
+            build/CanUsbTransceiver.hex
+            build/CanUsbTransceiver.bin
+            build/CanUsbTransceiver.map
+          if-no-files-found: error
+          retention-days: 30
+
+  static-analysis:
+    name: Static analysis
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install cppcheck
+        run: |
+          set -euo pipefail
+          for attempt in 1 2 3; do
+            sudo apt-get update && break || { echo "apt-get update failed ($attempt)"; sleep 10; }
+          done
+          sudo apt-get install -y cppcheck
+          cppcheck --version
+
+      # Only the hand-written application code is analysed. Drivers/,
+      # Middlewares/ and Core/Startup/ are STMicroelectronics / FreeRTOS vendor
+      # code and are not ours to fix.
+      - name: cppcheck
+        run: |
+          cppcheck \
+            --enable=warning,performance,portability \
+            --inline-suppr \
+            --std=c17 \
+            --error-exitcode=1 \
+            --suppress=missingInclude \
+            --suppress=missingIncludeSystem \
+            -I Core/Inc \
+            Core/Src/main.c \
+            Core/Src/circbuff.c \
+            Core/Src/crc.c \
+            Core/Src/app_freertos.c
+
+  source-list:
+    name: CMake source list in sync
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # Catches the classic drift: STM32CubeMX enables a peripheral, drops a new
+      # HAL .c into Drivers/, the CubeIDE build picks it up automatically and the
+      # CMake build silently keeps linking without it.
+      - name: Every source file is listed in CMakeLists.txt
+        run: |
+          set -uo pipefail
+          missing=0
+          while IFS= read -r f; do
+            if ! grep -qF "$f" CMakeLists.txt; then
+              echo "::error file=CMakeLists.txt::$f exists in the tree but is not listed in CMakeLists.txt"
+              missing=1
+            fi
+          done < <(
+            find Core/Src \
+                 Drivers/STM32G4xx_HAL_Driver/Src \
+                 Middlewares/Third_Party/FreeRTOS/Source \
+                 -maxdepth 1 -name '*.c' -type f
+            find Middlewares/Third_Party/FreeRTOS/Source/CMSIS_RTOS \
+                 Middlewares/Third_Party/FreeRTOS/Source/portable/GCC/ARM_CM4F \
+                 Middlewares/Third_Party/FreeRTOS/Source/portable/MemMang \
+                 -maxdepth 1 -name '*.c' -type f
+          )
+          exit $missing

@@ -1,0 +1,28 @@
+* text=auto eol=lf
+
+*.c      text
+*.h      text
+*.s      text diff=asm
+*.ld     text
+*.md     text
+*.yml    text
+*.cmake  text
+CMakeLists.txt text
+
+# STM32CubeIDE / CubeMX metadata - keep byte-identical, tools rewrite these
+*.ioc       text eol=lf
+.cproject   text eol=lf
+.project    text eol=lf
+*.launch    text eol=lf
+
+*.jpg    binary
+*.png    binary
+*.bin    binary
+*.hex    binary
+*.elf    binary
+
+# Keep vendor code out of the language statistics and diff noise
+Drivers/**              linguist-vendored
+Middlewares/**          linguist-vendored
+Core/Startup/**         linguist-vendored
+Core/Src/system_stm32g4xx.c linguist-vendored
